@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as vscode from 'vscode';
-import { toSDKPrompt } from '../out/infrastructure/vscode/open-code-chat-adapter.js';
+import { toSDKPrompt, toolImageSupport } from '../out/infrastructure/vscode/open-code-chat-adapter.js';
 
 function toolOutput(content) {
   const prompt = toSDKPrompt([
@@ -56,8 +56,8 @@ test('tool results preserve image and PDF data for native SDK providers', () => 
     type: 'content',
     value: [
       { type: 'text', text: 'read' },
-      { type: 'image-data', mediaType: 'image/png', data: 'AQID' },
-      { type: 'file-data', mediaType: 'application/pdf', data: 'BAUG' },
+      { type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AQID' } },
+      { type: 'file', mediaType: 'application/pdf', data: { type: 'data', data: 'BAUG' } },
     ],
   });
 });
@@ -68,7 +68,8 @@ test('tool results pass other binary media to the SDK instead of guessing provid
     result = toolOutput([new vscode.LanguageModelDataPart(new Uint8Array([1, 2]), 'audio/wav')]);
   });
   assert.deepEqual(result, {
-    type: 'content', value: [{ type: 'file-data', mediaType: 'audio/wav', data: 'AQI=' }],
+    type: 'content',
+    value: [{ type: 'file', mediaType: 'audio/wav', data: { type: 'data', data: 'AQI=' } }],
   });
 });
 
@@ -127,8 +128,8 @@ test('user messages preserve text, JSON, images and PDFs through the SDK prompt'
     content: [
       { type: 'text', text: 'hello' },
       { type: 'text', text: '{"answer":42}' },
-      { type: 'file', data: new Uint8Array([1, 2, 3]), mediaType: 'image/png' },
-      { type: 'file', data: new Uint8Array([4, 5, 6]), mediaType: 'application/pdf' },
+      { type: 'file', data: { type: 'data', data: new Uint8Array([1, 2, 3]) }, mediaType: 'image/png' },
+      { type: 'file', data: { type: 'data', data: new Uint8Array([4, 5, 6]) }, mediaType: 'application/pdf' },
     ],
   }]);
 });
@@ -146,4 +147,69 @@ test('assistant usage and cache-control data parts are not replayed as message c
     }]);
   });
   assert.deepEqual(prompt, [{ role: 'assistant', content: [{ type: 'text', text: 'visible' }] }]);
+});
+
+function toolOutputFor(apiType, content, multiPart = false) {
+  const prompt = toSDKPrompt([
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [
+      new vscode.LanguageModelToolCallPart('call-1', 'view', {}),
+    ] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelToolResultPart('call-1', content),
+    ] },
+  ], { id: 'm', providerPackage: '@ai-sdk/openai-compatible', apiType }, multiPart);
+  return prompt.find((message) => message.role === 'tool').content[0].output;
+}
+
+const IMAGE = () => new vscode.LanguageModelDataPart(new Uint8Array([1, 2, 3]), 'image/png');
+
+test('chat-completions without the opt-in replaces images with a readable note', () => {
+  const result = toolOutputFor('chat-completions', [
+    new vscode.LanguageModelTextPart('Viewed image.'),
+    IMAGE(),
+  ]);
+  assert.deepEqual(result.value[0], { type: 'text', text: 'Viewed image.' });
+  assert.equal(result.value[1].type, 'text');
+  assert.match(result.value[1].text, /an image omitted/);
+  // The bytes must not survive as base64 the model cannot decode.
+  assert.doesNotMatch(JSON.stringify(result), /AQID/);
+});
+
+test('chat-completions with the opt-in keeps image bytes for the SDK to encode', () => {
+  const result = toolOutputFor('chat-completions', [IMAGE()], true);
+  assert.deepEqual(result, {
+    type: 'content',
+    value: [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AQID' } }],
+  });
+});
+
+test('the opt-in keeps non-image files too and leaves text-only results alone', () => {
+  const withPdf = toolOutputFor('chat-completions', [
+    new vscode.LanguageModelDataPart(new Uint8Array([4, 5, 6]), 'application/pdf'),
+    IMAGE(),
+  ], true);
+  assert.deepEqual(withPdf.value.map((part) => part.mediaType), ['application/pdf', 'image/png']);
+  assert.deepEqual(toolOutputFor('chat-completions', [new vscode.LanguageModelTextPart('plain')], true),
+    { type: 'text', value: 'plain' });
+});
+
+test('native protocols always keep tool-result images, opt-in or not', () => {
+  for (const apiType of ['responses', 'messages', 'google']) {
+    for (const multiPart of [false, true]) {
+      assert.deepEqual(toolOutputFor(apiType, [IMAGE()], multiPart), {
+        type: 'content',
+        value: [{ type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AQID' } }],
+      }, `${apiType} (multipart=${multiPart}) should keep the image`);
+    }
+  }
+});
+
+test('toolImageSupport maps protocol and opt-in to transport capability', () => {
+  const model = (apiType) => ({ apiType });
+  assert.equal(toolImageSupport(model('responses'), false), 'native');
+  assert.equal(toolImageSupport(model('messages'), false), 'native');
+  assert.equal(toolImageSupport(model('google'), false), 'native');
+  assert.equal(toolImageSupport(model('chat-completions'), false), 'unsupported');
+  assert.equal(toolImageSupport(model('chat-completions'), true), 'multipart');
+  assert.equal(toolImageSupport(undefined, false), 'native');
 });

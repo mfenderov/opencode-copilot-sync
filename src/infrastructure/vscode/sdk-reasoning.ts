@@ -1,4 +1,4 @@
-import type { SharedV3ProviderOptions } from '@ai-sdk/provider';
+import type { SharedV4ProviderOptions } from '@ai-sdk/provider';
 import type { OpenCodeModel } from '../../models/domain/model.js';
 import { providerSpec } from './open-code-chat-adapter.js';
 
@@ -25,6 +25,6 @@ function selectedEffort(model: OpenCodeModel, value: unknown): string | undefine
   return knownEffort(normalizedEffort(value), model);
 }
 
-export function sdkProviderOptions(model: OpenCodeModel, selected: unknown): SharedV3ProviderOptions {
+export function sdkProviderOptions(model: OpenCodeModel, selected: unknown): SharedV4ProviderOptions {
   return providerSpec(model.providerPackage).reasoning(selectedEffort(model, selected), model);
 }

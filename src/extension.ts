@@ -52,11 +52,20 @@ function createChatProvider(
   context: vscode.ExtensionContext,
   outputChannel: vscode.LogOutputChannel
 ): OpenCodeChatAdapter {
-  return new OpenCodeChatAdapter(context, (message) => {
-    if (vscode.workspace.getConfiguration('opencode').get<boolean>('streamDiagnostics', false)) {
-      outputChannel.info(message);
+  return new OpenCodeChatAdapter(
+    context,
+    (message) => {
+      if (vscode.workspace.getConfiguration('opencode').get<boolean>('streamDiagnostics', false)) {
+        outputChannel.info(message);
+      }
+    },
+    {},
+    {
+      multiPartToolContent: vscode.workspace
+        .getConfiguration('opencode')
+        .get<boolean>('multiPartToolContent', false),
     }
-  });
+  );
 }
 
 function readCacheSelection(): CatalogSelection {

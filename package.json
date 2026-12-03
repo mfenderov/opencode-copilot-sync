@@ -145,6 +145,11 @@
           "type": "boolean",
           "default": false,
           "description": "Log per-request stream summaries ([Stream] request/completed lines with part counts, timing, and finish reason) to the OpenCode Copilot Sync output channel. Never includes prompt text, reasoning content, tool arguments, or credentials."
+        },
+        "opencode.multiPartToolContent": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send images from tool results to chat-completions models using OpenAI's multi-part tool content extension. Without this, image payloads are replaced by a note, because the base protocol can only carry text in a tool message. Enable only for endpoints that support it; an unsupported endpoint will reject the request. Models on the responses, messages, and google protocols always receive tool-result images."
         }
       }
     }
@@ -172,12 +177,12 @@
     "vscode": "file:./test/mocks/vscode"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "3.0.133",
-    "@ai-sdk/google": "3.0.139",
-    "@ai-sdk/mistral": "3.0.77",
-    "@ai-sdk/openai": "3.0.130",
-    "@ai-sdk/openai-compatible": "2.0.87",
-    "@ai-sdk/provider": "3.0.19",
+    "@ai-sdk/anthropic": "4.0.113",
+    "@ai-sdk/google": "4.0.130",
+    "@ai-sdk/mistral": "4.0.93",
+    "@ai-sdk/openai": "4.0.128",
+    "@ai-sdk/openai-compatible": "3.0.98",
+    "@ai-sdk/provider": "4.0.40",
     "undici": "^8.12.2"
   },
   "allowScripts": {

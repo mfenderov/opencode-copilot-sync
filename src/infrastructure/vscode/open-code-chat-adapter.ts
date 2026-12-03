@@ -6,7 +6,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createMistral } from '@ai-sdk/mistral';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3FunctionTool, LanguageModelV3ToolResultPart, SharedV3ProviderOptions } from '@ai-sdk/provider';
+import type { LanguageModelV4, LanguageModelV4Prompt, LanguageModelV4StreamPart, LanguageModelV4FunctionTool, LanguageModelV4ToolResultPart, SharedV4FileData, SharedV4ProviderOptions } from '@ai-sdk/provider';
 import type { OpenCodeApiType, OpenCodeModel, OpenCodeProviderPackage } from '../../models/domain/model.js';
 import { extensionUserAgent } from '../../extension-version.js';
 import { resolveApiKey } from './secret-store.js';
@@ -20,13 +20,13 @@ import {
   type StreamTimeoutOptions,
 } from '../http/stream-timeout-fetch.js';
 import { ConversationIdentity } from './conversation-identity.js';
-import { hostDataBytes, hostDataPart, textDataMime, toolResultOutput, type HostDataPart } from './sdk-content.js';
+import { hostDataBytes, hostDataPart, replaceToolImagesWithNote, textDataMime, toolResultOutput, type HostDataPart } from './sdk-content.js';
 import { reportSDKError } from './sdk-errors.js';
 import { sdkProviderOptions } from './sdk-reasoning.js';
 import { nativeReplay, restoreNativeReplay, SDKReplayCollector, sdkToolInput } from './sdk-replay.js';
 
 export type RegisteredModel = OpenCodeModel & vscode.LanguageModelChatInformation;
-type AssistantContent = Extract<LanguageModelV3Prompt[number], { role: 'assistant' }>['content'];
+type AssistantContent = Extract<LanguageModelV4Prompt[number], { role: 'assistant' }>['content'];
 
 export interface ChatStreamPolicy extends StreamTimeoutOptions {
   retryDelayMs(retryNumber: number): number;
@@ -247,7 +247,7 @@ function sanitizeSchemaNode(node: unknown, path: string, state: SchemaSanitizeSt
 function sanitizeToolSchema(
   schema: unknown,
   toolName: string
-): LanguageModelV3FunctionTool['inputSchema'] {
+): LanguageModelV4FunctionTool['inputSchema'] {
   const state: SchemaSanitizeState = { droppedEnums: [], inProgress: new Set() };
   const sanitized = sanitizeSchemaNode(schema, 'root', state);
   for (const dropped of state.droppedEnums) {
@@ -255,13 +255,23 @@ function sanitizeToolSchema(
       `[OpenCode] schema relaxed: dropped oversized enum on ${toolName}.${dropped.path} (${dropped.count} values)`
     );
   }
-  return sanitized as LanguageModelV3FunctionTool['inputSchema'];
+  return sanitized as LanguageModelV4FunctionTool['inputSchema'];
 }
 
-function toolResult(part: vscode.LanguageModelToolResultPart, names: Map<string, string>): LanguageModelV3ToolResultPart {
+function toolResult(
+  part: vscode.LanguageModelToolResultPart,
+  names: Map<string, string>,
+  toolImages: ToolImageSupport
+): LanguageModelV4ToolResultPart {
   const toolName = names.get(part.callId);
   if (!toolName) throw new Error(`No tool call found for result ${part.callId}`);
-  return { type: 'tool-result', toolCallId: part.callId, toolName, output: toolResultOutput(part.content) };
+  const output = toolResultOutput(part.content);
+  return {
+    type: 'tool-result',
+    toolCallId: part.callId,
+    toolName,
+    output: toolImages === 'unsupported' ? replaceToolImagesWithNote(output) : output,
+  };
 }
 
 function toolCallContentPart(
@@ -278,7 +288,7 @@ function dataContentPart(part: HostDataPart): AssistantContent[number] | undefin
   const data = hostDataBytes(part.data);
   return textDataMime(mimeType)
     ? { type: 'text', text: new TextDecoder('utf-8', { fatal: true }).decode(data) }
-    : { type: 'file', data, mediaType: mimeType };
+    : { type: 'file', data: { type: 'data', data }, mediaType: mimeType };
 }
 
 function contentPart(part: unknown, names: Map<string, string>): AssistantContent[number] | undefined {
@@ -468,7 +478,7 @@ interface PromptMessageState {
 const userRole: number = vscode.LanguageModelChatMessageRole.User;
 const assistantRole: number = vscode.LanguageModelChatMessageRole.Assistant;
 
-function pushAssistant(prompt: LanguageModelV3Prompt, state: PromptMessageState): AssistantContent {
+function pushAssistant(prompt: LanguageModelV4Prompt, state: PromptMessageState): AssistantContent {
   const replay = state.savedReplay && state.content.some((part) => part.type === 'tool-call')
     ? restoreNativeReplay(state.content, state.savedReplay)
     : state.content;
@@ -476,7 +486,7 @@ function pushAssistant(prompt: LanguageModelV3Prompt, state: PromptMessageState)
   return [];
 }
 
-function pushUser(prompt: LanguageModelV3Prompt, content: AssistantContent): AssistantContent {
+function pushUser(prompt: LanguageModelV4Prompt, content: AssistantContent): AssistantContent {
   if (!content.length) return content;
   const userContent = content.filter((part) => part.type === 'text' || part.type === 'file');
   if (userContent.length !== content.length) throw new Error('Tool calls must be in assistant messages');
@@ -484,15 +494,15 @@ function pushUser(prompt: LanguageModelV3Prompt, content: AssistantContent): Ass
   return [];
 }
 
-function pushSystem(prompt: LanguageModelV3Prompt, content: AssistantContent): AssistantContent {
+function pushSystem(prompt: LanguageModelV4Prompt, content: AssistantContent): AssistantContent {
   if (!content.length) return content;
   prompt.push({ role: 'system', content: content.map((part) => part.type === 'text' ? part.text : '').join('') });
   return [];
 }
 
-type ToolMessageContent = Extract<LanguageModelV3Prompt[number], { role: 'tool' }>['content'];
+type ToolMessageContent = Extract<LanguageModelV4Prompt[number], { role: 'tool' }>['content'];
 
-function pushToolResults(prompt: LanguageModelV3Prompt, content: AssistantContent): AssistantContent {
+function pushToolResults(prompt: LanguageModelV4Prompt, content: AssistantContent): AssistantContent {
   const toolOnly = content.every((part) => part.type === 'tool-result');
   if (!toolOnly || !content.length) return content;
   const results = [...content] as ToolMessageContent;
@@ -502,7 +512,7 @@ function pushToolResults(prompt: LanguageModelV3Prompt, content: AssistantConten
   return [];
 }
 
-function flushMessage(prompt: LanguageModelV3Prompt, state: PromptMessageState): AssistantContent {
+function flushMessage(prompt: LanguageModelV4Prompt, state: PromptMessageState): AssistantContent {
   if (!state.content.length) return state.content;
   if (state.role === assistantRole) return pushAssistant(prompt, state);
   if (state.role === userRole) return pushUser(prompt, state.content);
@@ -510,12 +520,13 @@ function flushMessage(prompt: LanguageModelV3Prompt, state: PromptMessageState):
 }
 
 function appendToolResult(
-  prompt: LanguageModelV3Prompt,
+  prompt: LanguageModelV4Prompt,
   names: Map<string, string>,
   part: vscode.LanguageModelToolResultPart,
-  state: PromptMessageState
+  state: PromptMessageState,
+  toolImages: ToolImageSupport
 ): AssistantContent {
-  const result = toolResult(part, names);
+  const result = toolResult(part, names, toolImages);
   const previous = prompt.length > 0 ? prompt[prompt.length - 1] : undefined;
   if (state.role === userRole && state.content.length === 0 && previous?.role === 'tool') {
     previous.content.push(result);
@@ -524,11 +535,38 @@ function appendToolResult(
   return pushToolResults(prompt, [...state.content, result]);
 }
 
+/**
+ * Whether the selected transport can carry an image inside a tool result.
+ *
+ * The responses, messages and google protocols all can. Chat Completions gives
+ * a `role: "tool"` message a plain string, so the only way to send image data
+ * is OpenAI's multi-part extension, which not every compatible endpoint
+ * implements -- hence the opt-in.
+ */
+export type ToolImageSupport = 'native' | 'multipart' | 'unsupported';
+
+export function toolImageSupport(
+  model: Pick<OpenCodeModel, 'apiType'> | undefined,
+  multiPartToolContent: boolean
+): ToolImageSupport {
+  if (!model) return 'native';
+  switch (model.apiType) {
+    case 'responses':
+    case 'messages':
+    case 'google':
+      return 'native';
+    case 'chat-completions':
+      return multiPartToolContent ? 'multipart' : 'unsupported';
+  }
+}
+
 export function toSDKPrompt(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
-  model?: Pick<OpenCodeModel, 'id' | 'providerPackage'>
-): LanguageModelV3Prompt {
-  const prompt: LanguageModelV3Prompt = [];
+  model?: Pick<OpenCodeModel, 'id' | 'providerPackage' | 'apiType'>,
+  multiPartToolContent = false
+): LanguageModelV4Prompt {
+  const toolImages = toolImageSupport(model, multiPartToolContent);
+  const prompt: LanguageModelV4Prompt = [];
   const names = new Map<string, string>();
   for (const message of messages) {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-conversion -- VS Code roles arrive as enum members; normalize for prompt assembly.
@@ -540,7 +578,7 @@ export function toSDKPrompt(
     };
     for (const part of message.content) {
       if (part instanceof vscode.LanguageModelToolResultPart) {
-        state.content = appendToolResult(prompt, names, part, state);
+        state.content = appendToolResult(prompt, names, part, state, toolImages);
       } else {
         const mapped = contentPart(part, names);
         if (mapped) state.content.push(mapped);
@@ -573,15 +611,15 @@ function reportToolCalls(
   for (const part of parts) reportToolCall(part, progress);
 }
 
-type ToolCallStreamPart = Extract<LanguageModelV3StreamPart, { type: 'tool-call' }>;
-type FinishStreamPart = Extract<LanguageModelV3StreamPart, { type: 'finish' }>;
+type ToolCallStreamPart = Extract<LanguageModelV4StreamPart, { type: 'tool-call' }>;
+type FinishStreamPart = Extract<LanguageModelV4StreamPart, { type: 'finish' }>;
 
 function reportToolCall(part: ToolCallStreamPart, progress: vscode.Progress<vscode.LanguageModelResponsePart>): void {
   progress.report(new vscode.LanguageModelToolCallPart(part.toolCallId, part.toolName, sdkToolInput(part)));
 }
 
 function reportRawPart(
-  part: Extract<LanguageModelV3StreamPart, { type: 'raw' }>,
+  part: Extract<LanguageModelV4StreamPart, { type: 'raw' }>,
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   state: StreamReportState
 ): void {
@@ -599,9 +637,16 @@ const FINISH_NOTICES: Record<string, string> = {
   length: '\n\nOpenCode: Response may be incomplete because the model reached its output token limit.',
   'content-filter': "\n\nOpenCode: The response was stopped by the model provider's content filter.",
   error: '\n\nOpenCode: The model provider reported an error while finishing the response.',
+  // V4 reports `interrupted` when the stream ended without a completion event.
+  interrupted: '\n\nOpenCode: Response may be incomplete because the stream ended without a completion event.',
 };
 
 function finishNotice(part: FinishStreamPart): string | undefined {
+  if (part.finishReason.unified === 'interrupted') {
+    return part.finishReason.raw === undefined
+      ? FINISH_NOTICES.interrupted
+      : '\n\nOpenCode: Response may be incomplete because the stream was interrupted.';
+  }
   if (part.finishReason.unified === 'other') {
     const detail = part.finishReason.raw === undefined
       ? 'the stream ended without a completion event'
@@ -621,7 +666,12 @@ function reportFinishPart(part: FinishStreamPart, progress: vscode.Progress<vsco
   }, 'usage'));
 }
 
-type ContentStreamPart = Exclude<LanguageModelV3StreamPart, { type: 'finish' | 'error' }>;
+type ContentStreamPart = Exclude<LanguageModelV4StreamPart, { type: 'finish' | 'error' }>;
+
+function fileStreamBytes(data: SharedV4FileData): Uint8Array | undefined {
+  if (data.type !== 'data') return undefined;
+  return typeof data.data === 'string' ? hostDataBytes(data.data) : data.data;
+}
 
 function reportContentPart(
   part: ContentStreamPart,
@@ -640,14 +690,18 @@ function reportContentPart(
     if (state.onToolCall) state.onToolCall(part);
     else reportToolCall(part, progress);
   } else if (part.type === 'file') {
-    progress.report(new vscode.LanguageModelDataPart(hostDataBytes(part.data), part.mediaType));
+    // V4 streams file data as a tagged union. Only the `data` variant can
+    // become a VS Code data part; `url` would need fetching first, so it is
+    // skipped rather than failing the whole stream.
+    const bytes = fileStreamBytes(part.data);
+    if (bytes) progress.report(new vscode.LanguageModelDataPart(bytes, part.mediaType));
   } else if (part.type === 'raw') {
     reportRawPart(part, progress, state);
   }
 }
 
 function reportPart(
-  part: LanguageModelV3StreamPart,
+  part: LanguageModelV4StreamPart,
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   state: StreamReportState
 ): void {
@@ -812,6 +866,7 @@ interface ProviderRequest {
   modelId: string;
   sdkFetch: typeof fetch;
   apiKey: string;
+  multiPartToolContent: boolean;
 }
 
 function providerFetches(
@@ -845,16 +900,23 @@ export const PROVIDER_PROTOCOLS: Record<OpenCodeProviderPackage, OpenCodeApiType
 
 interface ProviderSpec {
   protocols: Partial<Record<OpenCodeApiType, 'chat' | 'responses' | 'messages' | 'native'>>;
-  reasoning: (effort: string | undefined, model: OpenCodeModel) => SharedV3ProviderOptions;
-  create: (request: ProviderRequest, apiType: OpenCodeApiType) => LanguageModelV3;
+  reasoning: (effort: string | undefined, model: OpenCodeModel) => SharedV4ProviderOptions;
+  create: (request: ProviderRequest, apiType: OpenCodeApiType) => LanguageModelV4;
 }
 
 const PROVIDER_SPECS: Record<OpenCodeProviderPackage, ProviderSpec> = {
   '@ai-sdk/openai-compatible': {
     protocols: { 'chat-completions': 'chat' },
     reasoning: (effort) => ({ opencode: { strictJsonSchema: false, ...(effort ? { reasoningEffort: effort } : {}) } }),
-    create: ({ baseURL, modelId, sdkFetch, apiKey }) =>
-      createOpenAICompatible({ name: 'opencode', baseURL, apiKey, fetch: sdkFetch, includeUsage: true })(modelId),
+    create: ({ baseURL, modelId, sdkFetch, apiKey, multiPartToolContent }) =>
+      createOpenAICompatible({
+        name: 'opencode', baseURL, apiKey, fetch: sdkFetch, includeUsage: true,
+        // Lets the SDK emit image parts inside a tool message instead of
+        // stringifying them into base64 text. Opt-in: the resulting body is
+        // OpenAI's `image_url` shape, which only some compatible endpoints
+        // accept, so it is not on by default.
+        supportsMultiPartToolContent: multiPartToolContent,
+      })(modelId),
   },
   '@ai-sdk/openai': {
     protocols: { 'responses': 'responses', 'chat-completions': 'chat' },
@@ -899,26 +961,33 @@ export function providerSpec(packageName: string): ProviderSpec {
   return PROVIDER_SPECS[packageName as OpenCodeProviderPackage];
 }
 
-function providerModel(model: OpenCodeModel, request: ProviderRequest): LanguageModelV3 | undefined {
+function providerModel(model: OpenCodeModel, request: ProviderRequest): LanguageModelV4 | undefined {
   const spec = providerSpec(model.providerPackage);
   if (spec.protocols[model.apiType] === undefined) return undefined;
   return spec.create(request, model.apiType);
 }
 
-function protocolModel(model: OpenCodeModel, apiKey: string, streamPolicy: StreamTimeoutOptions): LanguageModelV3 {
+function protocolModel(
+  model: OpenCodeModel,
+  apiKey: string,
+  streamPolicy: StreamTimeoutOptions,
+  multiPartToolContent: boolean
+): LanguageModelV4 {
   const { sdkFetch } = providerFetches(model, streamPolicy);
-  const languageModel = providerModel(model, { baseURL: model.url, modelId: model.id, sdkFetch, apiKey });
+  const languageModel = providerModel(model, {
+    baseURL: model.url, modelId: model.id, sdkFetch, apiKey, multiPartToolContent,
+  });
   if (!languageModel) {
     throw new Error(`Unsupported provider ${model.providerPackage} for protocol ${model.apiType}.`);
   }
   return languageModel;
 }
 
-interface PreparedTools { tools?: LanguageModelV3FunctionTool[] }
+interface PreparedTools { tools?: LanguageModelV4FunctionTool[] }
 
 interface PreparedEffort { effort: unknown }
 
-interface PreparedPrompt { prompt: LanguageModelV3Prompt }
+interface PreparedPrompt { prompt: LanguageModelV4Prompt }
 
 interface PreparedChatRequest extends PreparedTools, PreparedEffort, PreparedPrompt {}
 
@@ -990,9 +1059,10 @@ function preparedEffort(options: vscode.ProvideLanguageModelChatResponseOptions)
 
 function preparedPrompt(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
-  model: OpenCodeModel
+  model: OpenCodeModel,
+  multiPartToolContent: boolean
 ): PreparedPrompt {
-  return { prompt: structuredClone(toSDKPrompt(messages, model)) };
+  return { prompt: structuredClone(toSDKPrompt(messages, model, multiPartToolContent)) };
 }
 
 interface PreparedModel { readonly model: OpenCodeModel }
@@ -1004,12 +1074,13 @@ function preparedModel(model: OpenCodeModel): PreparedModel {
 function prepareChatRequest(
   messages: readonly vscode.LanguageModelChatRequestMessage[],
   options: vscode.ProvideLanguageModelChatResponseOptions,
-  model: OpenCodeModel
+  model: OpenCodeModel,
+  multiPartToolContent = false
 ): PreparedChatRequest {
   return {
     ...preparedTools(options),
     ...preparedEffort(options),
-    ...preparedPrompt(messages, model),
+    ...preparedPrompt(messages, model, multiPartToolContent),
     ...preparedModel(model),
   };
 }
@@ -1025,6 +1096,7 @@ interface StreamAttemptRequest {
   prepared: PreparedChatRequest;
   controller: AbortController;
   lastAttempt: boolean;
+  multiPartToolContent: boolean;
 }
 
 interface StreamAttemptState {
@@ -1059,13 +1131,13 @@ function createStreamAttemptState(request: StreamAttemptRequest): StreamAttemptS
   };
 }
 
-function isTerminalPart(part: LanguageModelV3StreamPart): boolean {
+function isTerminalPart(part: LanguageModelV4StreamPart): boolean {
   return part.type === 'finish';
 }
 
-async function requestStream(request: StreamAttemptRequest): Promise<AsyncIterable<LanguageModelV3StreamPart>> {
-  const { model, apiKey, sessionId, options, streamPolicy, prepared, controller } = request;
-  const timedModel = protocolModel(model, apiKey, streamPolicy);
+async function requestStream(request: StreamAttemptRequest): Promise<AsyncIterable<LanguageModelV4StreamPart>> {
+  const { model, apiKey, sessionId, options, streamPolicy, prepared, controller, multiPartToolContent } = request;
+  const timedModel = protocolModel(model, apiKey, streamPolicy, multiPartToolContent);
   const { stream } = await timedModel.doStream({
     prompt: prepared.prompt,
     tools: prepared.tools,
@@ -1080,7 +1152,7 @@ async function requestStream(request: StreamAttemptRequest): Promise<AsyncIterab
 }
 
 function finishTerminal(
-  part: Extract<LanguageModelV3StreamPart, { type: 'finish' }>,
+  part: Extract<LanguageModelV4StreamPart, { type: 'finish' }>,
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   state: StreamAttemptState
 ): void {
@@ -1089,7 +1161,7 @@ function finishTerminal(
 }
 
 function reportAttemptPart(
-  part: LanguageModelV3StreamPart,
+  part: LanguageModelV4StreamPart,
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   state: StreamAttemptState
 ): boolean {
@@ -1185,6 +1257,7 @@ async function runChatStream(
   streamPolicy: ChatStreamPolicy,
   diagnosticsLog: ((message: string) => void) | undefined,
   prepared: PreparedChatRequest,
+  multiPartToolContent: boolean,
   setActiveController: (controller: AbortController | undefined) => void
 ): Promise<void> {
   for (let attempt = 0; attempt <= MAX_STREAM_RETRIES; attempt += 1) {
@@ -1195,6 +1268,7 @@ async function runChatStream(
       continuation = await streamAttempt({
         model, apiKey, sessionId, options, progress, diagnosticsLog, streamPolicy, prepared, controller,
         lastAttempt: attempt === MAX_STREAM_RETRIES,
+        multiPartToolContent,
       });
     } finally {
       setActiveController(undefined);
@@ -1206,6 +1280,21 @@ async function runChatStream(
       prepared.prompt.push({ role: 'user', content: [{ type: 'text', text: CONTINUATION_INSTRUCTION }] });
     }
   }
+}
+
+export interface ChatAdapterOptions {
+  /**
+   * Opt into OpenAI's multi-part tool-result content.
+   *
+   * Without it, a tool that returns an image has its payload stringified into
+   * base64 *text* by the chat-completions codec -- the model never sees pixels.
+   * With it, the SDK emits a proper `image_url` part inside the tool message.
+   *
+   * Off by default: that shape is an OpenAI extension, so endpoints that only
+   * implement base Chat Completions may reject the request outright. Callers
+   * enable it per provider.
+   */
+  multiPartToolContent?: boolean;
 }
 
 export class OpenCodeChatAdapter implements vscode.LanguageModelChatProvider<RegisteredModel> {
@@ -1220,12 +1309,16 @@ export class OpenCodeChatAdapter implements vscode.LanguageModelChatProvider<Reg
   constructor(
     private readonly context: Pick<vscode.ExtensionContext, 'secrets'> & Partial<Pick<vscode.ExtensionContext, 'globalState'>>,
     private readonly log?: (message: string) => void,
-    streamPolicy: Partial<ChatStreamPolicy> = {}
+    streamPolicy: Partial<ChatStreamPolicy> = {},
+    options: ChatAdapterOptions = {}
   ) {
     this.identities = new ConversationIdentity(context.globalState);
     this.streamPolicy = { ...defaultChatStreamPolicy, ...streamPolicy };
     this.useConfiguredTimeout = streamPolicy.chunkTimeoutMs === undefined;
+    this.multiPartToolContent = options.multiPartToolContent ?? false;
   }
+
+  private readonly multiPartToolContent: boolean;
 
   updateModels(models: OpenCodeModel[]): void {
     this.models = models.map((model) => ({
@@ -1258,7 +1351,7 @@ export class OpenCodeChatAdapter implements vscode.LanguageModelChatProvider<Reg
     let activeController: AbortController | undefined;
     const subscription = token.onCancellationRequested(() => { activeController?.abort(); });
     try {
-      const prepared = prepareChatRequest(messages, options, model);
+      const prepared = prepareChatRequest(messages, options, model, this.multiPartToolContent);
       const streamPolicy = this.useConfiguredTimeout
         ? { ...this.streamPolicy, chunkTimeoutMs: configuredStreamIdleTimeoutMs() }
         : this.streamPolicy;
@@ -1272,6 +1365,7 @@ export class OpenCodeChatAdapter implements vscode.LanguageModelChatProvider<Reg
         streamPolicy,
         this.log,
         prepared,
+        this.multiPartToolContent,
         (controller) => { activeController = controller; }
       );
     } catch (error) {
