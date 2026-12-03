@@ -1,13 +1,13 @@
 import { Buffer } from 'node:buffer';
 import * as vscode from 'vscode';
-import type { LanguageModelV3ToolResultOutput } from '@ai-sdk/provider';
+import type { LanguageModelV4ToolResultOutput } from '@ai-sdk/provider';
 
 export interface HostDataPart {
   mimeType: string;
   data: unknown;
 }
 
-type ToolContent = Extract<LanguageModelV3ToolResultOutput, { type: 'content' }>['value'][number];
+type ToolContent = Extract<LanguageModelV4ToolResultOutput, { type: 'content' }>['value'][number];
 
 function recordObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -53,9 +53,9 @@ function dataToolContent(part: HostDataPart): ToolContent | undefined {
   if (mimeType === 'cache_control') return undefined;
   const bytes = hostDataBytes(part.data);
   if (textDataMime(mimeType)) return { type: 'text', text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
-  const data = Buffer.from(bytes).toString('base64');
-  if (mimeType.startsWith('image/')) return { type: 'image-data', mediaType: mimeType, data };
-  return { type: 'file-data', mediaType: mimeType, data };
+  // V4 folds the old `image-data`/`file-data` distinction into a single `file`
+  // part: the media type says what it is, and the data is a tagged union.
+  return { type: 'file', mediaType: mimeType, data: { type: 'data', data: Buffer.from(bytes).toString('base64') } };
 }
 
 function stringValue(value: unknown): string | undefined {
@@ -80,7 +80,7 @@ function textToolContent(part: unknown): ToolContent {
   return knownTextPart(part) ?? rejectedContent(part);
 }
 
-export function toolResultOutput(content: readonly unknown[]): LanguageModelV3ToolResultOutput {
+export function toolResultOutput(content: readonly unknown[]): LanguageModelV4ToolResultOutput {
   const parts: ToolContent[] = [];
   for (const part of content) {
     const data = hostDataPart(part);
@@ -91,4 +91,39 @@ export function toolResultOutput(content: readonly unknown[]): LanguageModelV3To
     return { type: 'text', value: parts.map((part) => part.text).join('\n') };
   }
   return { type: 'content', value: parts };
+}
+
+function isFileToolContent(part: ToolContent): boolean {
+  return part.type === 'file' && part.mediaType.startsWith('image/');
+}
+
+/**
+ * Replace image parts with a note the model can actually read.
+ *
+ * Only needed where the transport cannot carry tool-result images -- see
+ * toolImageSupport(). The chat-completions codec falls back to
+ * `JSON.stringify` for a multi-part tool output, which turns an image part into
+ * `{"type":"file","data":{"type":"data","data":"<base64>"}}` in the *text*
+ * channel: the model receives a wall of base64 instead of pixels, and has no
+ * way to know an image was ever intended. Replacing the part with readable text
+ * is strictly better than shipping the payload.
+ */
+export function replaceToolImagesWithNote(
+  output: LanguageModelV4ToolResultOutput
+): LanguageModelV4ToolResultOutput {
+  if (output.type !== 'content') return output;
+  const images = output.value.filter(isFileToolContent).length;
+  if (!images) return output;
+  const noun = images === 1 ? 'an image' : `${images} images`;
+  return {
+    type: 'content',
+    value: [
+      ...output.value.filter((part) => !isFileToolContent(part)),
+      {
+        type: 'text',
+        text: `[Attached ${noun} omitted: this provider protocol cannot carry images inside ` +
+          'tool results. Use a vision model on the responses or messages protocol to see them.]',
+      },
+    ],
+  };
 }

@@ -264,7 +264,9 @@ test('chat adapter continues timed-out partial text in a separate prompt message
   assert.equal(requests.length, 2);
   assert.equal(parts.filter((part) => part instanceof vscode.LanguageModelTextPart).map((part) => part.value).join(''), 'partial completion');
   assert.deepEqual(requests[1].body.input.slice(-2), [
-    { role: 'assistant', content: [{ type: 'output_text', text: 'partial ' }] },
+    // The SDK encodes Responses-API assistant text as a plain string, which is
+    // valid per the API; only non-empty text is emitted at all.
+    { role: 'assistant', content: 'partial ' },
     { role: 'user', content: [{ type: 'input_text', text: 'The previous response was interrupted. Continue from where you left off without repeating completed content.' }] },
   ]);
 });
@@ -1147,4 +1149,81 @@ test('host cancellation aborts the pending stream without replaying the request'
   emitter.fire();
   await settled;
   assert.equal(requests.length, 1);
+});
+
+function sendChatCompletion(res, model, text = 'ok') {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const emit = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+  const base = { id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 1, model };
+  emit({ ...base, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] });
+  emit({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+async function createToolImageServer(t, adapterOptions) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    requests.push(body);
+    sendChatCompletion(res, body.model);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const { OpenCodeChatAdapter } = await import('../out/infrastructure/vscode/open-code-chat-adapter.js');
+  const provider = new OpenCodeChatAdapter(
+    { secrets: { get: async () => 'sk-local-test' } }, undefined, {}, adapterOptions
+  );
+  const model = {
+    id: 'chat-tool-image', name: 'Chat tool image', family: 'chat-tool-image',
+    providerPackage: '@ai-sdk/openai-compatible', catalog: 'go',
+    apiType: 'chat-completions', url: `http://127.0.0.1:${server.address().port}/v1`,
+    maxInputTokens: 112000, maxOutputTokens: 16000, contextWindow: 128000,
+    vision: true, thinking: false, toolCalling: true,
+  };
+  provider.updateModels([model]);
+  return { provider, model, requests };
+}
+
+function toolImageMessages() {
+  return [
+    { role: vscode.LanguageModelChatMessageRole.Assistant, content: [
+      new vscode.LanguageModelToolCallPart('call-1', 'screenshot', {}),
+    ] },
+    { role: vscode.LanguageModelChatMessageRole.User, content: [
+      new vscode.LanguageModelToolResultPart('call-1', [
+        new vscode.LanguageModelDataPart(new Uint8Array([1, 2, 3]), 'image/png'),
+      ]),
+    ] },
+  ];
+}
+
+const toolMessageOf = (body) => body.messages.find((message) => message.role === 'tool');
+
+test('chat-completions sends image bytes in the tool message when the extension is enabled', async (t) => {
+  const { provider, model, requests } = await createToolImageServer(t, { multiPartToolContent: true });
+  await provider.provideLanguageModelChatResponse(model, toolImageMessages(), {
+    modelOptions: { _conversationId: 'tool-image-multipart' }, toolMode: vscode.LanguageModelChatToolMode.Auto,
+  }, { report: () => {} }, token());
+  const tool = toolMessageOf(requests[0]);
+  if (typeof tool.content === 'string') {
+    // Without the provider honouring the extension the SDK falls back to text;
+    // surface that as a failure rather than silently accepting base64.
+    assert.fail(`expected structured tool content, got text: ${tool.content}`);
+  }
+  assert.ok(Array.isArray(tool.content), 'tool content should be a part array');
+  assert.deepEqual(tool.content.find((part) => part.type === 'image_url')?.image_url.url, 'data:image/png;base64,AQID');
+});
+
+test('chat-completions replaces the image with a note when the extension is disabled', async (t) => {
+  const { provider, model, requests } = await createToolImageServer(t, {});
+  await provider.provideLanguageModelChatResponse(model, toolImageMessages(), {
+    modelOptions: { _conversationId: 'tool-image-off' }, toolMode: vscode.LanguageModelChatToolMode.Auto,
+  }, { report: () => {} }, token());
+  const tool = toolMessageOf(requests[0]);
+  assert.ok(typeof tool.content === 'string', 'without the extension the tool body stays a string');
+  assert.match(tool.content, /image omitted/);
+  assert.doesNotMatch(tool.content, /AQID/);
 });

@@ -2,18 +2,19 @@ import { Buffer } from 'node:buffer';
 import { isDeepStrictEqual } from 'node:util';
 import { isJSONObject } from '@ai-sdk/provider';
 import type {
-  LanguageModelV3Prompt,
-  LanguageModelV3StreamPart,
-  SharedV3ProviderOptions,
+  LanguageModelV4Prompt,
+  LanguageModelV4StreamPart,
+  SharedV4FileData,
+  SharedV4ProviderOptions,
 } from '@ai-sdk/provider';
 import type { OpenCodeModel } from '../../models/domain/model.js';
 import { hostDataBytes } from './sdk-content.js';
 
-type AssistantContent = Extract<LanguageModelV3Prompt[number], { role: 'assistant' }>['content'];
+type AssistantContent = Extract<LanguageModelV4Prompt[number], { role: 'assistant' }>['content'];
 type TextBlock = Extract<AssistantContent[number], { type: 'text' | 'reasoning' }>;
 type ToolCall = Extract<AssistantContent[number], { type: 'tool-call' }>;
-type ToolCallStreamPart = Extract<LanguageModelV3StreamPart, { type: 'tool-call' }>;
-type TextStreamPart = Extract<LanguageModelV3StreamPart, {
+type ToolCallStreamPart = Extract<LanguageModelV4StreamPart, { type: 'tool-call' }>;
+type TextStreamPart = Extract<LanguageModelV4StreamPart, {
   type: 'text-start' | 'text-delta' | 'text-end' | 'reasoning-start' | 'reasoning-delta' | 'reasoning-end';
 }>;
 
@@ -23,7 +24,7 @@ function recordObject(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function isTextStreamPart(part: LanguageModelV3StreamPart): part is TextStreamPart {
+function isTextStreamPart(part: LanguageModelV4StreamPart): part is TextStreamPart {
   return part.type === 'text-start' || part.type === 'text-delta' || part.type === 'text-end' ||
     part.type === 'reasoning-start' || part.type === 'reasoning-delta' || part.type === 'reasoning-end';
 }
@@ -41,9 +42,9 @@ export function sdkToolInput(part: ToolCallStreamPart): Record<string, unknown> 
 }
 
 function mergeOptions(
-  current: SharedV3ProviderOptions | undefined,
-  incoming: SharedV3ProviderOptions | undefined
-): SharedV3ProviderOptions | undefined {
+  current: SharedV4ProviderOptions | undefined,
+  incoming: SharedV4ProviderOptions | undefined
+): SharedV4ProviderOptions | undefined {
   if (!incoming) return current;
   const result = { ...current };
   for (const [provider, value] of Object.entries(incoming)) {
@@ -56,7 +57,7 @@ export class SDKReplayCollector {
   private readonly content: AssistantContent = [];
   private readonly blocks = new Map<string, TextBlock>();
 
-  observe(part: LanguageModelV3StreamPart): void {
+  observe(part: LanguageModelV4StreamPart): void {
     if (isTextStreamPart(part)) {
       this.observeText(part);
     } else if (part.type === 'tool-call') {
@@ -67,7 +68,7 @@ export class SDKReplayCollector {
     } else if (part.type === 'file') {
       this.content.push({
         type: 'file', mediaType: part.mediaType,
-        data: typeof part.data === 'string' ? part.data : Buffer.from(part.data).toString('base64'),
+        data: storedFileData(part.data),
         providerOptions: part.providerMetadata,
       });
     }
@@ -95,12 +96,12 @@ export class SDKReplayCollector {
   }
 }
 
-function validProviderOptions(value: unknown): value is SharedV3ProviderOptions {
+function validProviderOptions(value: unknown): value is SharedV4ProviderOptions {
   return !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.values(value).every((item) => !!item && typeof item === 'object' && !Array.isArray(item) && isJSONObject(item));
 }
 
-function providerOptions(value: unknown): SharedV3ProviderOptions | undefined {
+function providerOptions(value: unknown): SharedV4ProviderOptions | undefined {
   if (value === undefined) return undefined;
   if (!validProviderOptions(value)) {
     throw new Error('Invalid native tool replay metadata.');
@@ -110,7 +111,7 @@ function providerOptions(value: unknown): SharedV3ProviderOptions | undefined {
 
 interface StoredText {
   text: string;
-  providerOptions: SharedV3ProviderOptions | undefined;
+  providerOptions: SharedV4ProviderOptions | undefined;
 }
 
 function storedText(part: Record<string, unknown>): StoredText | undefined {
@@ -129,7 +130,7 @@ function toTextContent(
 
 function textReplayPart(
   part: Record<string, unknown>,
-  options: SharedV3ProviderOptions | undefined
+  options: SharedV4ProviderOptions | undefined
 ): AssistantContent[number] | undefined {
   const stored = storedText(part);
   return stored && stored.providerOptions === options
@@ -139,7 +140,7 @@ function textReplayPart(
 
 function toolReplayPart(
   part: Record<string, unknown>,
-  options: SharedV3ProviderOptions | undefined
+  options: SharedV4ProviderOptions | undefined
 ): AssistantContent[number] | undefined {
   if (part.type === 'tool-call' && typeof part.toolCallId === 'string' &&
     typeof part.toolName === 'string' && recordObject(part.input)) {
@@ -150,17 +151,47 @@ function toolReplayPart(
 
 interface StoredFile {
   mediaType: string;
-  data: string;
-  providerOptions: SharedV3ProviderOptions | undefined;
+  data: SharedV4FileData;
+  providerOptions: SharedV4ProviderOptions | undefined;
 }
 
+/** Base64-encode a data variant, leaving URL/reference shapes alone. */
+function storedFileData(data: SharedV4FileData): SharedV4FileData {
+  if (data.type !== 'data') return data;
+  return {
+    type: 'data',
+    data: typeof data.data === 'string' ? data.data : Buffer.from(data.data).toString('base64'),
+  };
+}
+
+/**
+ * Read a persisted file part. Snapshots written before the V4 upgrade stored
+ * `data` as a bare base64 string; those are lifted into the tagged shape so the
+ * replay format stays backward compatible.
+ */
 function fileReplyPart(part: Record<string, unknown>): StoredFile | undefined {
   if (part.type !== 'file') return undefined;
   const mediaType = typeof part.mediaType === 'string' ? part.mediaType : undefined;
-  const data = typeof part.data === 'string' ? part.data : undefined;
-  return mediaType && data
-    ? { mediaType, data, providerOptions: providerOptions(part.providerOptions) }
-    : undefined;
+  if (!mediaType) return undefined;
+  const raw = part.data;
+  if (typeof raw === 'string') {
+    return { mediaType, data: { type: 'data', data: raw }, providerOptions: providerOptions(part.providerOptions) };
+  }
+  const tagged = recordObject(raw);
+  if (tagged?.type === 'data') {
+    const data = typeof tagged.data === 'string' ? tagged.data : undefined;
+    return data
+      ? { mediaType, data: { type: 'data', data }, providerOptions: providerOptions(part.providerOptions) }
+      : undefined;
+  }
+  if (tagged?.type === 'url' && typeof tagged.url === 'string') {
+    return {
+      mediaType,
+      data: { type: 'url', url: new URL(tagged.url) },
+      providerOptions: providerOptions(part.providerOptions),
+    };
+  }
+  return undefined;
 }
 
 function toFileContent(file: StoredFile): Extract<AssistantContent[number], { type: 'file' }> {
@@ -169,7 +200,7 @@ function toFileContent(file: StoredFile): Extract<AssistantContent[number], { ty
 
 function fileReplayPart(
   part: Record<string, unknown>,
-  options: SharedV3ProviderOptions | undefined
+  options: SharedV4ProviderOptions | undefined
 ): AssistantContent[number] | undefined {
   const file = fileReplyPart(part);
   return file && file.providerOptions === options ? toFileContent(file) : undefined;
@@ -220,11 +251,16 @@ function toolCalls(content: AssistantContent): ToolCall[] {
   return content.filter((part): part is ToolCall => part.type === 'tool-call');
 }
 
+function fileBytes(data: SharedV4FileData): Uint8Array | undefined {
+  if (data.type === 'data') return typeof data.data === 'string' ? hostDataBytes(data.data) : data.data;
+  return undefined;
+}
+
 function fileData(content: AssistantContent): { mediaType: string; data: string }[] {
   return content.flatMap((part) => {
-    if (part.type !== 'file' || part.data instanceof URL) return [];
-    const bytes = typeof part.data === 'string' ? hostDataBytes(part.data) : part.data;
-    return [{ mediaType: part.mediaType, data: Buffer.from(bytes).toString('base64') }];
+    if (part.type !== 'file') return [];
+    const bytes = fileBytes(part.data);
+    return bytes ? [{ mediaType: part.mediaType, data: Buffer.from(bytes).toString('base64') }] : [];
   });
 }
 
